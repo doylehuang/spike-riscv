@@ -1,8 +1,10 @@
-# spike-riscv — RISC-V 64-bit Bare-Metal SoC Demo (Spike + Custom MMIO Peripherals)
+# spike-riscv — RISC-V 64-bit Bare-Metal & FreeRTOS SoC Demo (Spike + Custom MMIO Peripherals)
 
-本專案提供一個可在 **WSL + Spike + `riscv64-unknown-elf-gcc`** 環境下完整編譯與執行的 **RISC-V 64-bit Bare-Metal SoC 範例程式**。
+本專案提供可在 **WSL + Spike + `riscv64-unknown-elf-gcc`** 環境下完整編譯與執行的兩套 RISC-V 64-bit 系統範例：
+1. **Bare-Metal 雙核 SMP SoC 範例 (`build/soc_demo.elf`)**：涵蓋 UART / CLINT / PLIC / I2C / Mailbox (雙核 IPC + 協處理器 RPC) / GPIO。
+2. **FreeRTOS RV64 即時作業系統 (`build/freertos_demo.elf`)**：採用官方 **FreeRTOS-Kernel (`portable/GCC/RISC-V`)** + `heap_4` + 1000 Hz CLINT Tick + PLIC 中斷喚醒機制，整合多任務排程、Queue、Mutex、Binary Semaphore、Task Notification、Software Timer 與 Event Group。
 
-除了 Spike 內建的 **NS16550A UART / CLINT / PLIC / HTIF** 外，本專案也透過 Spike 的 `--extlib` / `--device` 機制實作了真正的硬體 **MMIO 外設外掛 (`libperipherals.so`)**，包含 **I2C Master 控制器（掛載 3 顆虛擬 I2C Slave）**、**3 通道硬體 Mailbox（支援雙核 Hart0↔Hart1 IPC 與硬體協處理器 RPC）** 以及 **32-bit GPIO 控制器**，且所有外設皆完整串接至 **PLIC 外部中斷**。
+透過 Spike 的 `--extlib` / `--device` 機制，本專案也實作了 Host 端硬體 **MMIO 外設外掛 (`build/libperipherals.so`)**，讓 Bare-Metal 與 FreeRTOS 皆可驅動真實的 MMIO 暫存器與 PLIC 外部中斷。
 
 ---
 
@@ -30,35 +32,42 @@
 
 ---
 
+## FreeRTOS 系統任務架構 (`freertos/`)
+
+| 任務 / 元件 | 優先權 | RTOS 同步機制 | 功能說明 |
+| :--- | :--- | :--- | :--- |
+| **`GPIO_Event`** | 4 (高) | `xTaskNotifyFromISR(eSetBits)` | 由 PLIC IRQ 6 立即搶佔喚醒，驗證 GPIO Loopback 上升緣事件 |
+| **`I2C_Sensor`** | 3 | `vTaskDelayUntil` + `xI2cMutex` + `xI2cDoneSem` (ISR) | 週期性讀取 TMP102 / IMU、讀寫 EEPROM，將取樣送入 `xSensorQueue` |
+| **`Mailbox_RPC`** | 3 | `xSensorQueue` + `vTaskNotifyGiveFromISR` | 接收感測資料，透過 Mailbox Ch2 協處理器計算硬體 CRC32 並回傳 `xReportQueue` |
+| **`Sys_Monitor`** | 2 | `xReportQueue` + `xUartMutex` + `xSystemEvents` | 彙整遙測報告、列印 Heap / Stack High-Water Mark 與 ISR 統計並結束模擬 |
+| **`GpioPulse` Timer** | `Tmr Svc` | FreeRTOS Software Timer (`xTimerCreate`) | 每 10 ticks 週期性觸發 GPIO 輸出脈衝 |
+| **`IDLE` Hook** | 0 | `vApplicationIdleHook()` (`wfi`) | 無任務執行時進入 `wfi`，讓 Spike 高效推進 CLINT tick |
+
+---
+
 ## 目錄結構
 
 ```text
 .
 ├── Makefile
-├── linker.ld                    # RV64 裸機連結腳本 (含 .tohost 與多核 Stack)
-├── plugins/                     # Host 端 Spike MMIO 外設模擬外掛 (C++)
-│   ├── i2c_device.cc            # I2C Master + TMP102 / EEPROM / IMU 虛擬裝置
-│   ├── mailbox_device.cc        # 3 通道硬體 Mailbox + 協處理器 RPC 服務
-│   └── gpio_device.cc           # 32-bit GPIO + Loopback + 上升緣中斷
-└── firmware/                    # Target 端 RV64 裸機韌體 (C + Assembly)
-    ├── arch/
-    │   ├── start.S              # 多核開機、BSS 清除、每核獨立 Stack、Trap Vector
-    │   ├── csr.h                # M-mode CSR 操作與位元定義
-    │   └── trap.h / trap.c      # CLINT Timer/IPI 與 PLIC 外部中斷分派器
-    ├── drivers/
-    │   ├── platform.h           # 記憶體映射與 MMIO 存取函式
-    │   ├── htif.h / htif.c      # Spike HTIF 結束機制 (tohost/fromhost)
-    │   ├── uart.h / uart.c      # NS16550A UART 驅動
-    │   ├── clint.h / clint.c    # CLINT 計時器與核間軟體中斷 (IPI)
-    │   ├── plic.h / plic.c      # 多核 PLIC 外部中斷控制器驅動
-    │   ├── i2c.h / i2c.c        # I2C Master 驅動 (Scan / Read / Write / TMP102)
-    │   ├── mailbox.h / mailbox.c# Mailbox IPC 與協處理器 RPC 驅動
-    │   └── gpio.h / gpio.c      # GPIO 方向、讀寫、Loopback 與中斷驅動
-    ├── lib/
-    │   ├── spinlock.h           # RISC-V `amoswap.w` 原子自旋鎖
-    │   ├── string.h / string.c  # Freestanding 記憶體與字串函式
-    │   └── printf.h / printf.c  # 執行緒安全的 UART `kprintf`
-    └── main.c                   # 完整 6 大項外設與雙核 SMP 整合測試程式
+├── linker.ld                        # Bare-Metal RV64 連結腳本
+├── third_party/
+│   └── FreeRTOS-Kernel/             # 官方 FreeRTOS-Kernel (git submodule)
+├── plugins/                         # Host 端 Spike MMIO 外設模擬外掛 (C++)
+│   ├── i2c_device.cc
+│   ├── mailbox_device.cc
+│   └── gpio_device.cc
+├── firmware/                        # 共用外設驅動 + Bare-Metal 雙核示範程式
+│   ├── arch/                        # start.S, csr.h, trap.c
+│   ├── drivers/                     # htif, uart, clint, plic, i2c, mailbox, gpio
+│   ├── lib/                         # spinlock, string, printf
+│   └── main.c
+└── freertos/                        # FreeRTOS RV64 整合與多任務系統
+    ├── FreeRTOSConfig.h             # CLINT 1000 Hz tick, heap_4, hooks 設定
+    ├── freertos_linker.ld           # 含 __freertos_irq_stack_top 的連結腳本
+    ├── start_freertos.S             # 安裝 freertos_risc_v_trap_handler
+    ├── port_platform.h / .c         # PLIC 外部中斷轉接至 FreeRTOS ISR + Kernel Hooks
+    └── main_freertos.c              # 4 任務 + Software Timer + ISR 整合系統
 ```
 
 ---
@@ -66,16 +75,21 @@
 ## 快速建置與執行
 
 ```bash
-# 1. 編譯 Spike 外設外掛 (.so) 與 RISC-V 64-bit 裸機韌體 (.elf / .bin)
+# 若首次 clone 本 repo，請記得拉取 FreeRTOS-Kernel submodule：
+git submodule update --init --recursive
+
+# 1. 編譯全部 (Bare-Metal + FreeRTOS + Spike Plugins)
 make
 
-# 2. 啟動雙核 (-p2) Spike 模擬並執行所有外設測試 (UART/CLINT/I2C/Mailbox/GPIO)
+# 2. 執行 FreeRTOS RV64 系統
+make run-freertos
+
+# 3. 執行 Bare-Metal 雙核 (-p2) SoC 測試
 make run
 
-# 其他常用指令
-make run-single   # 單核 (-p1) 模式執行
-make dts          # 檢視包含自訂外設的完整 Device Tree Source
-make dump         # 產生反組譯檔 build/soc_demo.dump
-make debug        # 進入 Spike 互動式除錯模式 (-d)
-make clean        # 清除建置產物
+# 其他指令
+make run-single      # Bare-Metal 單核 (-p1) 模式
+make dump-freertos   # 產生 FreeRTOS 反組譯檔 build/freertos_demo.dump
+make debug-freertos  # 進入 Spike 互動除錯器除錯 FreeRTOS
+make clean           # 清除建置產物
 ```
