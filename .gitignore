@@ -1,0 +1,13 @@
+# Build outputs
+build/
+*.o
+*.elf
+*.bin
+*.dump
+*.map
+*.so
+
+# Editor / OS artifacts
+*.swp
+*~
+.DS_Store
